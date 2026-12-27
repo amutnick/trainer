@@ -82,6 +82,7 @@ class Trainer:
     def __init__(self, cfg: Config, resume: bool = False, device: torch.device | None = None):
         self.cfg, self.resume = cfg, resume
         self.device = device or model.pick_device()
+        self._cuda = self.device.type == "cuda"
         self.dir = cfg.run_dir
         self.state_path = self.dir / "resume.pt"
         if resume and not self.state_path.exists():
@@ -96,7 +97,7 @@ class Trainer:
         self.items = found.items
         for w in found.warnings:
             print(f"warning: {w}")
-        if self.device.type != "cuda":
+        if not self._cuda:
             print(f"warning: no CUDA GPU found, training on {self.device.type} will be very slow")
 
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -159,9 +160,10 @@ class Trainer:
 
                 done = step + 1
                 average = loss if average is None else 0.98 * average + 0.02 * loss
+                vram = {"vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2)} if self._cuda else {}
                 self._record(done, loss=loss, grad_norm=norm, lr=self.optimizer.param_groups[0]["lr"],
-                             seconds=time.perf_counter() - began)
-                bar.set_postfix(loss=f"{average:.4f}", **self._vram())
+                             seconds=time.perf_counter() - began, **vram)
+                bar.set_postfix(loss=f"{average:.4f}", **vram)
                 bar.update()
                 if stop.requested:
                     return done
@@ -286,8 +288,3 @@ class Trainer:
         if self._tensorboard:
             for k, v in values.items():
                 self._tensorboard.add_scalar(k, v, step)
-
-    def _vram(self) -> dict[str, str]:
-        if self.device.type != "cuda":
-            return {}
-        return {"vram": f"{torch.cuda.max_memory_allocated() / 2**30:.1f}GB"}

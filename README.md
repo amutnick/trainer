@@ -7,6 +7,11 @@ on one NVIDIA GPU: from captioned images (a subject or style), or from before/af
 > run with the real weights or on a GPU, and `quantize` and `adamw8bit` are untested because they need CUDA.
 > Do a short run first: `--set train.steps=20 --set sample.every=0`.
 
+## Google Colab
+
+No GPU of your own? [Open the notebook in Colab](https://colab.research.google.com/github/amutnick/trainer/blob/HEAD/colab.ipynb).
+It reads images from your Google Drive, runs a 20-step test and saves a report, then trains in full if you tick the box.
+
 ## Install
 
 Needs Python 3.10+ and a CUDA build of PyTorch.
@@ -94,7 +99,7 @@ output/my_dog/
   my_dog.safetensors               final LoRA
   my_dog-step000250.safetensors    one per save.every steps
   samples/                         previews; step 0 is the untrained baseline
-  metrics.jsonl                    loss, gradient norm, learning rate and time per step
+  metrics.jsonl                    loss, gradient norm, learning rate, time and peak GPU memory per step
   config.yaml, resume.pt           exact settings, and the state used by --resume
 output/.cache/                     encoded images and captions, shared between runs; safe to delete
 ```

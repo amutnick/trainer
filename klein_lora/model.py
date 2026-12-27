@@ -17,6 +17,7 @@ from diffusers import (
 )
 from peft import LoraConfig, get_peft_model_state_dict, set_peft_model_state_dict
 from safetensors.torch import save_file
+from transformers import Qwen3ForCausalLM
 
 from .config import Config, ConfigError, NetworkConfig, TimestepConfig
 
@@ -48,9 +49,11 @@ def load_vae(base: str, dtype: torch.dtype, device: torch.device) -> Autoencoder
 
 
 def load_text_pipeline(base: str, dtype: torch.dtype, device: torch.device) -> Flux2KleinPipeline:
-    pipe = Flux2KleinPipeline.from_pretrained(base, vae=None, transformer=None, scheduler=None, dtype=dtype)
-    pipe.text_encoder.to(device).eval().requires_grad_(False)
-    return pipe
+    # Loaded straight onto the device: at 8 GB, a copy in system memory first would not fit on a free Colab machine.
+    encoder = Qwen3ForCausalLM.from_pretrained(base, subfolder="text_encoder", dtype=dtype, device_map={"": device})
+    encoder.eval().requires_grad_(False)
+    return Flux2KleinPipeline.from_pretrained(
+        base, text_encoder=encoder, vae=None, transformer=None, scheduler=None, dtype=dtype)
 
 
 def load_transformer(cfg: Config, device: torch.device) -> Flux2Transformer2DModel:
