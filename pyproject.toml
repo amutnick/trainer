@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "klein-lora"
+version = "0.1.0"
+description = "LoRA trainer for FLUX.2 [klein] Base 4B"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "torch>=2.4",
+  "diffusers>=0.43",
+  "transformers>=4.56",
+  "peft>=0.17",
+  "accelerate>=1.0",
+  "safetensors",
+  "numpy",
+  "pillow",
+  "pyyaml",
+  "tqdm",
+]
+
+[project.optional-dependencies]
+quant = ["bitsandbytes>=0.46"]  # adamw8bit, nf4 and int8
+prodigy = ["prodigyopt"]
+tensorboard = ["tensorboard"]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+klein-lora = "klein_lora.cli:main"
+
+[tool.setuptools]
+packages = ["klein_lora"]
+
+[tool.setuptools.package-data]
+klein_lora = ["template.yaml"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,57 @@
+# klein-lora training config. Every value shown is the default unless marked REQUIRED.
+name: my_lora                 # REQUIRED: used for the run folder and file names
+output_dir: output
+base_model: black-forest-labs/FLUX.2-klein-base-4B   # hub id or local diffusers folder
+trigger: null                 # e.g. "sks_dog". Replaces [trigger] in captions, or is prepended if absent
+
+datasets:
+  - path: datasets/my_images  # REQUIRED: images plus same-named .txt captions
+    repeats: 1                # show this folder N times per epoch (balances folders)
+    default_caption: null     # used for images that have no .txt
+    flip: false               # also train on mirrored copies (not for faces, text or logos)
+    weight: 1.0               # loss weight; use < 1 for regularisation images
+
+resolution: [1024]            # several values, e.g. [512, 768, 1024], train every image at each size
+max_aspect: 2.0               # images more elongated than this get cropped
+
+network:
+  rank: 16                    # 8-16 for style, 16-32 for characters or complex concepts
+  alpha: 16                   # effective strength is alpha / rank
+  dropout: 0.0
+  targets: attention          # attention | attention_text | all | a list of regexes on module names
+
+train:
+  steps: 2000
+  batch_size: 1
+  grad_accum: 1
+  lr: 1.0e-4                  # use 1.0 with prodigy
+  optimizer: adamw            # adamw | adamw8bit | prodigy
+  weight_decay: 0.01
+  lr_schedule: constant       # constant | cosine | linear
+  warmup_steps: 50
+  max_grad_norm: 1.0
+  caption_dropout: 0.05       # chance of training a sample with an empty prompt (keeps CFG working)
+  gradient_checkpointing: true
+  quantize: none              # none | int8 | nf4 (CUDA only)
+  dtype: bf16                 # bf16 | fp32
+  seed: 42
+
+timesteps:
+  sampling: logit_normal      # logit_normal | uniform
+  mean: 0.0                   # logit_normal only: > 0 favours composition, < 0 favours fine detail
+  std: 1.0
+  shift: auto                 # auto = by resolution; or a number, 1.0 = no shift
+
+save:
+  every: 250                  # steps between LoRA files; 0 = only at the end
+  dtype: fp16                 # fp16 | bf16 | fp32
+  tensorboard: false
+
+sample:
+  every: 250                  # steps between preview images; 0 = off
+  prompts: []                 # e.g. ["a photo of [trigger] on a beach"]
+  width: 1024
+  height: 1024
+  steps: 28
+  guidance: 4.0
+  seed: 42
