@@ -69,7 +69,8 @@ class Cache:
         return [apply_trigger(p, self.cfg.trigger, prepend=False) for p in self.cfg.sample.prompts]
 
     def build(self, items: list[Item], device: torch.device) -> None:
-        todo = {self.latent_path(i): i for i in tqdm(items, desc="Checking cache", leave=False)}
+        pictures = [*items, *(i.reference_item for i in items if i.reference)]
+        todo = {self.latent_path(i): i for i in tqdm(pictures, desc="Checking cache", leave=False)}
         todo = {p: i for p, i in todo.items() if not p.exists()}
         if todo:
             # Full precision: nothing else is loaded, and encoding errors would be baked in for the whole run.

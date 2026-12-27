@@ -6,6 +6,7 @@ trigger: null                 # e.g. "sks_dog". Replaces [trigger] in captions, 
 
 datasets:
   - path: datasets/my_images  # REQUIRED: images plus same-named .txt captions
+    reference_path: null      # edit LoRAs only: folder of same-named "before" images; captions are the instruction
     repeats: 1                # show this folder N times per epoch (balances folders)
     default_caption: null     # used for images that have no .txt
     flip: false               # also train on mirrored copies (not for faces, text or logos)
@@ -50,7 +51,8 @@ save:
 sample:
   every: 250                  # steps between preview images; 0 = off
   prompts: []                 # e.g. ["a photo of [trigger] on a beach"]
-  width: 1024
+  images: []                  # edit LoRAs only: "before" images, one per prompt or one for all
+  width: 1024                 # with images, only the total area counts and the shape follows the image
   height: 1024
   steps: 28
   guidance: 4.0

@@ -99,3 +99,50 @@ def test_batch_plan():
     # Random access after a restart gives the same schedule.
     assert BatchPlan(items, 2, 1)[13] == plan[13]
     assert [plan[i] for i in range(5)] != [plan[i] for i in range(5, 10)]
+
+
+def edit_config(make_config, images, references):
+    return load_config(make_config(datasets=[{"path": str(images), "reference_path": str(references)}]))
+
+
+def test_edit_pairs_are_matched_by_name(make_config, images, references):
+    found = require_items(edit_config(make_config, images, references))
+    assert found.pairs == found.images == 4 and not found.warnings
+    for item in found.items:
+        assert item.reference == references / f"{item.path.stem}.jpg"
+        assert item.reference_item.size == item.size and item.reference_item.path == item.reference
+
+
+def test_edit_pair_problems(make_config, images, references):
+    (references / "0.jpg").unlink()
+    (references / "1.jpg").write_bytes(b"nope")
+    Image.new("RGB", (260, 420)).save(references / "2.jpg")  # its target is 420x260
+    Image.new("RGB", (300, 300)).save(references / "extra.jpg")
+    Image.new("RGB", (300, 300)).save(references / "3.png")
+    found = scan(edit_config(make_config, images, references))
+    errors, warnings = "\n".join(found.errors), "\n".join(found.warnings)
+    assert "no reference image for" in errors and "0.png" in errors
+    assert "cannot read" in errors and "1.jpg" in errors
+    assert "two reference images share a name" in errors
+    assert "differ in shape" in warnings and "extra.jpg" in warnings
+    same = scan(edit_config(make_config, images, images))
+    assert "same folder" in same.errors[0]
+    assert "reference folder not found" in scan(edit_config(make_config, images, images / "no")).errors[0]
+
+
+@pytest.mark.parametrize("nested", ["references", "targets"])
+def test_edit_folders_may_be_nested(make_config, images, references, nested):
+    outer, inner = (images, references) if nested == "references" else (references, images)
+    inner = inner.rename(outer / "inner")
+    targets, refs = (outer, inner) if nested == "references" else (inner, outer)
+    found = require_items(edit_config(make_config, targets, refs))
+    assert found.images == found.pairs == 4 and not found.warnings
+    assert all(i.path.suffix == ".png" and i.reference.suffix == ".jpg" for i in found.items)
+
+
+def test_batches_never_mix_edit_pairs_with_plain_images():
+    items = [Item(Path(str(i)), "", (256, 256), reference=Path("r") if i % 2 else None) for i in range(8)]
+    plan = BatchPlan(items, batch_size=3, seed=1)
+    batches = [plan[i] for i in range(plan.batches_per_epoch)]
+    assert sorted(i for b in batches for i in b) == list(range(8))
+    assert all(len({i % 2 for i in b}) == 1 for b in batches)

@@ -12,6 +12,7 @@ from safetensors.torch import load_file
 from klein_lora import model
 from klein_lora.cli import main
 from klein_lora.config import ConfigError, NetworkConfig, TimestepConfig, TrainConfig, load_config
+from klein_lora.data import fit_image, load_image
 from klein_lora.train import Trainer, lr_factor
 
 CPU = torch.device("cpu")
@@ -74,6 +75,38 @@ def test_loss_target_is_the_velocity():
 
     latents, noise = torch.randn(2, 128, 4, 6), torch.randn(2, 128, 4, 6)
     loss = model.flow_loss(Perfect(), latents, torch.zeros(2, 512, 48), noise, torch.tensor([0.2, 0.9]))
+    torch.testing.assert_close(loss, torch.zeros(2))
+
+
+def test_edit_loss_matches_what_the_pipeline_asks_of_the_model(tiny_base):
+    pipe = Flux2KleinPipeline.from_pretrained(tiny_base)
+    calls = []
+    pipe.transformer.register_forward_pre_hook(lambda m, a, kw: calls.append(kw), with_kwargs=True)
+    embeds = model.encode_prompt(pipe, "make it blue")
+    noise = torch.randn(1, 128, 16, 24)
+    before = Image.effect_noise((384, 256), 80).convert("RGB")
+    pipe(image=before, prompt_embeds=embeds, latents=noise, height=256, width=384, num_inference_steps=1,
+         guidance_scale=1.0, output_type="latent")
+    pixels = torch.from_numpy(np.array(before)).permute(2, 0, 1)[None].float() / 127.5 - 1
+    reference = model.encode_pixels(pipe.vae, pixels)
+    model.flow_loss(pipe.transformer, torch.zeros_like(noise), embeds, noise, torch.ones(1), reference)
+    theirs, ours = calls
+    assert ours["hidden_states"].shape == (1, 2 * 16 * 24, 128)
+    torch.testing.assert_close(ours["hidden_states"], theirs["hidden_states"], atol=1e-4, rtol=1e-4)
+    for key in ("img_ids", "txt_ids"):
+        assert torch.equal(ours[key], theirs[key]), key
+
+
+def test_edit_loss_ignores_the_output_for_reference_tokens():
+    class Perfect:
+        dtype = torch.float32
+
+        def __call__(self, hidden_states, **kwargs):
+            velocity = Flux2KleinPipeline._pack_latents(noise - latents)
+            return (torch.cat([velocity, torch.full_like(velocity, 99)], dim=1),)
+
+    latents, noise, reference = torch.randn(3, 2, 128, 4, 6)
+    loss = model.flow_loss(Perfect(), latents, torch.zeros(2, 512, 48), noise, torch.tensor([0.2, 0.9]), reference)
     torch.testing.assert_close(loss, torch.zeros(2))
 
 
@@ -233,6 +266,57 @@ def test_command_line_end_to_end(make_config, tiny_base, tmp_path, capsys):
                  "--width", "256", "--height", "256", "--steps", "2", "--count", "2",
                  "--out", str(tmp_path / "gen")]) == 0
     assert len(list((tmp_path / "gen").iterdir())) == 2
+
+
+def test_edit_training_pairs_each_target_with_its_own_reference(make_config, tiny_base, images, references,
+                                                                monkeypatch):
+    path = make_config(base_model=str(tiny_base), save=QUIET, sample=QUIET,
+                       datasets=[{"path": str(images), "reference_path": str(references), "flip": True}],
+                       train={"steps": 8, "batch_size": 2, "dtype": "fp32", "caption_dropout": 0.0})
+    trainer = Trainer(load_config(path), device=CPU)
+    seen, real = [], model.flow_loss
+
+    def spy(transformer, latents, prompts, noise, sigmas, reference):
+        seen.extend(zip(latents, reference, strict=True))
+        return real(transformer, latents, prompts, noise, sigmas, reference)
+
+    monkeypatch.setattr(model, "flow_loss", spy)
+    trainer.run()
+    vae = model.load_vae(str(tiny_base), torch.float32, CPU)
+
+    def encode(file, item):
+        pixels = np.array(fit_image(load_image(file), item.size, item.flip))
+        return model.encode_pixels(vae, torch.from_numpy(pixels).permute(2, 0, 1)[None].float() / 127.5 - 1)[0]
+
+    expected = [(encode(i.path, i), encode(references / f"{i.path.stem}.jpg", i)) for i in trainer.items]
+    assert len(seen) >= len(expected) == 8
+    for target, reference in seen:
+        assert any(target.shape == t.shape and torch.allclose(target, t, atol=1e-4)
+                   and torch.allclose(reference, r, atol=1e-4) for t, r in expected)
+
+
+def test_edit_command_line_end_to_end(make_config, tiny_base, images, references, tmp_path, capsys):
+    before = references / "2.jpg"  # 420x260
+    path = make_config(
+        base_model=str(tiny_base), datasets=[{"path": str(images), "reference_path": str(references)}],
+        train={"steps": 2}, save=QUIET,
+        sample={"every": 2, "prompts": ["one", "two"], "images": [str(before)], "width": 256, "height": 256,
+                "steps": 2})
+    assert main(["check", str(path)]) == 0
+    assert "4 images (4 edit pairs)" in capsys.readouterr().out
+    assert main(["train", str(path)]) == 0
+    run = tmp_path / "out" / "run"
+    previews = sorted((run / "samples").iterdir())
+    assert len(previews) == 4
+    assert Image.open(previews[0]).size == (320, 192)  # the shape follows the reference
+    out = tmp_path / "gen"
+    command = ["generate", "x", "--lora", str(run / "run.safetensors"), "--model", str(tiny_base), "--steps", "1",
+               "--out", str(out)]
+    assert main([*command, "--image", str(before), "--image", str(images / "0.png")]) == 0
+    (result,) = out.iterdir()
+    assert Image.open(result).size == (416, 256)
+    assert main([*command, "--image", "missing.png"]) == 2
+    assert main(["train", str(path), "--set", "name=b", "--set", "sample.images=[missing.png]"]) == 2
 
 
 def test_command_line_errors(tmp_path, capsys):

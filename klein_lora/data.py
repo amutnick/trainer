@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import random
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -28,12 +28,19 @@ class Item:
     flip: bool = False
     weight: float = 1.0
     repeats: int = 1
+    reference: Path | None = None  # the "before" image of an edit pair
+
+    @property
+    def reference_item(self) -> Item | None:
+        """The reference as an item of its own, cropped and flipped exactly like the target."""
+        return replace(self, path=self.reference, reference=None) if self.reference else None
 
 
 @dataclass
 class Scan:
     items: list[Item] = field(default_factory=list)
     images: int = 0
+    pairs: int = 0  # how many of the images have a reference
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -86,6 +93,24 @@ def fit_image(im: Image.Image, size: tuple[int, int], flip: bool = False) -> Ima
     return ImageOps.mirror(im) if flip else im
 
 
+def find_images(root: Path, exclude: Path | None = None) -> list[Path]:
+    return sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
+                  and not any(part.startswith(".") for part in p.relative_to(root).parts)
+                  and not (exclude and p.is_relative_to(exclude)))
+
+
+def find_references(root: Path, targets: Path, result: Scan) -> dict[Path, Path]:
+    """Map each reference image's relative path, without its extension, to the file."""
+    references = {}
+    # Either folder may sit inside the other, so each search leaves out the other one.
+    for path in find_images(root, exclude=targets if targets.is_relative_to(root) else None):
+        key = path.relative_to(root).with_suffix("")
+        if key in references:
+            result.errors.append(f"two reference images share a name: {references[key]} and {path}")
+        references[key] = path
+    return references
+
+
 def scan(cfg: Config) -> Scan:
     result = Scan()
     resolutions = sorted(set(cfg.resolution))
@@ -95,8 +120,19 @@ def scan(cfg: Config) -> Scan:
         if not root.is_dir():
             result.errors.append(f"dataset folder not found: {root}")
             continue
-        paths = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
-                       and not any(part.startswith(".") for part in p.relative_to(root).parts))
+        references = None
+        reference_root = Path(ds.reference_path).expanduser() if ds.reference_path else None
+        if reference_root:
+            if not reference_root.is_dir():
+                result.errors.append(f"reference folder not found: {reference_root}")
+                continue
+            if reference_root.resolve() == root.resolve():
+                result.errors.append(f"path and reference_path are the same folder: {root}")
+                continue
+            root, reference_root = root.resolve(), reference_root.resolve()
+            references = find_references(reference_root, root, result)
+        inside = reference_root if reference_root and reference_root.is_relative_to(root) else None
+        paths = find_images(root, exclude=inside)
         if not paths:
             result.errors.append(f"no images in {root} (looked for {', '.join(sorted(IMAGE_SUFFIXES))})")
         captioned = Counter(p.with_suffix("") for p in paths)
@@ -109,6 +145,20 @@ def scan(cfg: Config) -> Scan:
             except Exception as e:
                 result.errors.append(f"cannot read {path}: {e}")
                 continue
+            reference = None
+            if references is not None:
+                reference = references.pop(path.relative_to(root).with_suffix(""), None)
+                if reference is None:
+                    result.errors.append(f"no reference image for {path} (looked in {reference_root})")
+                    continue
+                try:
+                    ref_width, ref_height = load_image(reference).size
+                except Exception as e:
+                    result.errors.append(f"cannot read {reference}: {e}")
+                    continue
+                if abs(math.log(ref_width / ref_height) - math.log(width / height)) > 0.05:
+                    result.warnings.append(f"{path} ({width}x{height}) and its reference ({ref_width}x{ref_height}) "
+                                           "differ in shape, so cropping will misalign them")
             sidecar = path.with_suffix(".txt")
             try:
                 caption = sidecar.read_text(encoding="utf-8-sig") if sidecar.is_file() else ds.default_caption
@@ -123,6 +173,7 @@ def scan(cfg: Config) -> Scan:
                 result.errors.append(f"caption for {path} uses [trigger] but no trigger is set")
                 continue
             result.images += 1
+            result.pairs += reference is not None
             aspect = max(width / height, height / width)
             if aspect > cfg.max_aspect * 1.1:
                 result.warnings.append(f"{path} is {aspect:.1f}:1 and will be cropped (max_aspect {cfg.max_aspect:g})")
@@ -134,7 +185,10 @@ def scan(cfg: Config) -> Scan:
                         continue  # too small for this size, but already covered by a lower one
                     result.warnings.append(f"{path} is {width}x{height} and will be upscaled {scale:.1f}x")
                 for flip in (False, True) if ds.flip else (False,):
-                    result.items.append(Item(path, caption, size, flip, ds.weight, ds.repeats))
+                    result.items.append(Item(path, caption, size, flip, ds.weight, ds.repeats, reference))
+        if references:
+            result.warnings.append(f"{len(references)} image(s) in {reference_root} have no matching target, "
+                                   f"e.g. {next(iter(references.values()))}")
     return result
 
 
@@ -151,14 +205,15 @@ class BatchPlan:
     """Random-access batch schedule.
 
     ``plan[n]`` depends only on the seed and n, so resuming a run at any step reproduces the
-    exact order without saving any sampler state. All items in a batch share one size.
+    exact order without saving any sampler state. All items in a batch share one size, and either
+    all or none of them have a reference image.
     """
 
     def __init__(self, items: list[Item], batch_size: int, seed: int):
         self.batch_size, self.seed = batch_size, seed
-        self.groups: dict[tuple[int, int], list[int]] = defaultdict(list)
+        self.groups: dict[tuple, list[int]] = defaultdict(list)
         for i, item in enumerate(items):
-            self.groups[item.size] += [i] * item.repeats
+            self.groups[item.size, item.reference is not None] += [i] * item.repeats
         self.batches_per_epoch = sum(math.ceil(len(g) / batch_size) for g in self.groups.values())
         if not self.batches_per_epoch:
             raise DatasetError("the dataset is empty")
@@ -169,8 +224,8 @@ class BatchPlan:
         if self._epoch is None or self._epoch[0] != epoch:
             rng = random.Random(f"{self.seed}/{epoch}")
             batches = []
-            for size in sorted(self.groups):
-                group = self.groups[size].copy()
+            for key in sorted(self.groups):
+                group = self.groups[key].copy()
                 rng.shuffle(group)
                 batches += [group[i:i + self.batch_size] for i in range(0, len(group), self.batch_size)]
             rng.shuffle(batches)

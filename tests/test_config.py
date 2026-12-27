@@ -35,6 +35,7 @@ def test_override_does_not_leak_through_yaml_anchors(tmp_path):
     ("train.lr=.nan", "train.lr"),
     ("sample.width=1000", "sample.width"),
     ("timesteps.shift=high", "timesteps.shift"),
+    ("sample={prompts: [a, b, c], images: [x, y]}", "sample.images"),
     ("name=../escape", "name"),
     ("datasets=[]", "datasets"),
     ("datasets=[{repeats: 2}]", "missing required setting: datasets[0].path"),

@@ -23,6 +23,7 @@ class ConfigError(ValueError):
 @dataclass
 class DatasetConfig:
     path: str
+    reference_path: str | None = None
     repeats: int = 1
     default_caption: str | None = None
     flip: bool = False
@@ -74,6 +75,7 @@ class SaveConfig:
 class SampleConfig:
     every: int = 250
     prompts: list[str] = field(default_factory=list)
+    images: list[str] = field(default_factory=list)
     width: int = 1024
     height: int = 1024
     steps: int = 28
@@ -145,6 +147,8 @@ class Config:
         choice("save.dtype", self.save.dtype, ("fp16", "bf16", "fp32"))
         need(self.save.every >= 0 and s.every >= 0, "save.every and sample.every must not be negative")
         need(s.steps >= 1, "sample.steps must be at least 1")
+        need(len(s.images) in (0, 1, len(s.prompts)),
+             "sample.images: give one image for all prompts, or exactly one per prompt")
         for key in ("width", "height"):
             v = getattr(s, key)
             need(v >= 256 and v % 16 == 0, f"sample.{key} must be at least 256 and a multiple of 16")

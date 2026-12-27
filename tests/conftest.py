@@ -60,6 +60,17 @@ def images(tmp_path):
 
 
 @pytest.fixture
+def references(tmp_path, images):
+    """A "before" image for every image, in another format to show that only the name has to match."""
+    folder = tmp_path / "before"
+    folder.mkdir()
+    for path in images.glob("*.png"):
+        with Image.open(path) as im:
+            im.rotate(180).save(folder / f"{path.stem}.jpg")
+    return folder
+
+
+@pytest.fixture
 def make_config(tmp_path, images):
     """Write a config file; keyword arguments replace or extend top-level sections."""
 

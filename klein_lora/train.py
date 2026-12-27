@@ -17,7 +17,7 @@ from tqdm import tqdm
 from . import model
 from .cache import Cache, free_memory
 from .config import Config, ConfigError, TrainConfig
-from .data import BatchPlan, require_items
+from .data import BatchPlan, fit_image, load_image, make_buckets, pick_bucket, require_items
 
 
 def lr_factor(step: int, cfg: TrainConfig) -> float:
@@ -92,6 +92,7 @@ class Trainer:
     def run(self) -> Path:
         cfg, t = self.cfg, self.cfg.train
         found = require_items(cfg)
+        self.sample_images = [load_image(Path(p).expanduser()) for p in self._checked_sample_images()]
         self.items = found.items
         for w in found.warnings:
             print(f"warning: {w}")
@@ -114,7 +115,8 @@ class Trainer:
         if start >= t.steps:
             raise ConfigError(f"this run is already at step {start}; raise train.steps to continue it")
 
-        print(f"{found.images} images, {self.plan.batches_per_epoch} batches per epoch, "
+        pairs = f" ({found.pairs} edit pairs)" if found.pairs else ""
+        print(f"{found.images} images{pairs}, {self.plan.batches_per_epoch} batches per epoch, "
               f"about {t.steps * t.grad_accum / self.plan.batches_per_epoch:.1f} epochs; "
               f"{sum(p.numel() for p in self.params) / 1e6:.1f}M trainable parameters")
         final = self.dir / f"{cfg.name}.safetensors"
@@ -176,6 +178,9 @@ class Trainer:
         torch.manual_seed((t.seed * 1_000_003 + n) % 2**63)  # LoRA dropout uses the global generator
         batch = [self.items[i] for i in self.plan[n]]
         latents = torch.stack([self.cache.latent(i) for i in batch])
+        reference = None
+        if batch[0].reference:  # the batch plan never mixes the two kinds
+            reference = torch.stack([self.cache.latent(i.reference_item) for i in batch]).to(self.device)
         drop = torch.rand(len(batch), generator=rng) < t.caption_dropout
         prompts = torch.stack([self.cache.prompt("" if d else i.caption) for i, d in zip(batch, drop, strict=True)])
         noise = torch.randn(latents.shape, generator=rng)
@@ -187,7 +192,7 @@ class Trainer:
         latents, prompts, noise, sigmas, weights = (
             x.to(self.device) for x in (latents, prompts, noise, sigmas, weights))
         with autocast(cfg, self.device):
-            losses = model.flow_loss(self.transformer, latents, prompts, noise, sigmas)
+            losses = model.flow_loss(self.transformer, latents, prompts, noise, sigmas, reference)
         loss = (losses * weights).mean() / t.grad_accum
         loss.backward()
         return loss.item()
@@ -216,6 +221,21 @@ class Trainer:
         self.optimizer.load_state_dict(state["optimizer"])
         return state["step"]
 
+    def _checked_sample_images(self) -> list[str]:
+        for p in self.cfg.sample.images:
+            if not Path(p).expanduser().is_file():
+                raise ConfigError(f"sample.images: file not found: {p}")
+        return self.cfg.sample.images
+
+    def _preview_input(self, i: int) -> dict:
+        """Size and reference image for preview i, with references prepared just like in training."""
+        s = self.cfg.sample
+        if not self.sample_images:
+            return {"width": s.width, "height": s.height}
+        image = self.sample_images[i if len(self.sample_images) > 1 else 0]
+        size = pick_bucket(*image.size, make_buckets(int(math.sqrt(s.width * s.height)), self.cfg.max_aspect))
+        return {"image": fit_image(image, size), "width": size[0], "height": size[1]}
+
     def _sample(self, step: int) -> None:
         cfg, s = self.cfg, self.cfg.sample
         prompts = self.cache.sample_prompts()
@@ -235,7 +255,7 @@ class Trainer:
                     image = pipe(
                         prompt_embeds=self.cache.prompt(prompt)[None].to(self.device, dtype),
                         negative_prompt_embeds=self.cache.prompt("")[None].to(self.device, dtype),
-                        width=s.width, height=s.height, num_inference_steps=s.steps, guidance_scale=s.guidance,
+                        **self._preview_input(i), num_inference_steps=s.steps, guidance_scale=s.guidance,
                         generator=torch.Generator().manual_seed(s.seed),
                     ).images[0]
                 image.save(folder / f"step{step:06d}_{i:02d}.png")

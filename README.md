@@ -1,7 +1,7 @@
 # klein-lora
 
 Train LoRAs for [FLUX.2 \[klein\] Base 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B)
-from a folder of images, on one NVIDIA GPU.
+on one NVIDIA GPU: from captioned images (a subject or style), or from before/after pairs (an edit).
 
 > **Status:** tested on CPU with a miniature randomly initialised klein (same model classes). It has not yet been
 > run with the real weights or on a GPU, and `quantize` and `adamw8bit` are untested because they need CUDA.
@@ -57,6 +57,36 @@ The base model (about 16 GB) downloads from Hugging Face on first use.
    klein-lora generate "a photo of sks_dog in space" --lora output/my_dog/my_dog.safetensors --model distilled
    ```
 
+## Edit LoRAs
+
+An edit LoRA learns a change to make to an existing image, such as "turn this photo into a pencil sketch". It needs
+pairs: the result goes in `path`, and the starting image goes in `reference_path` under the same name (the extension
+may differ). The caption is the instruction.
+
+```
+datasets/sketch/after/001.png    the sketch
+datasets/sketch/after/001.txt    ->  turn this photo into a pencil sketch
+datasets/sketch/before/001.jpg   the photo
+```
+
+```yaml
+datasets:
+  - path: datasets/sketch/after
+    reference_path: datasets/sketch/before
+    default_caption: turn this photo into a pencil sketch   # instead of .txt files, if it never varies
+sample:
+  prompts: ["turn this photo into a pencil sketch"]
+  images: [datasets/test_photo.jpg]                         # a photo that is not in the training set
+```
+
+Both images of a pair should have the same shape and framing, as they are cropped identically; `check` reports
+missing pairs and mismatched shapes. A `trigger` is optional. Each step processes twice as many image tokens, so it is
+slower and needs more memory. Edit pairs and ordinary images can be mixed in one run as separate `datasets` entries.
+
+```shell
+klein-lora generate "turn this photo into a pencil sketch" --image photo.jpg --lora output/sketch/sketch.safetensors
+```
+
 ## Output
 
 ```
@@ -98,7 +128,7 @@ The loss is noisy because it depends mostly on the random noise level of each st
 
 ## Not supported
 
-Multi-GPU training, image-editing (reference image) LoRAs, and text encoder training.
+Multi-GPU training, training with more than one reference image per target, and text encoder training.
 
 ## Development
 

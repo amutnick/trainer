@@ -112,20 +112,29 @@ def sample_sigmas(n: int, cfg: TimestepConfig, shift: float, generator: torch.Ge
 
 
 def flow_loss(transformer, latents: torch.Tensor, prompt_embeds: torch.Tensor, noise: torch.Tensor,
-              sigmas: torch.Tensor) -> torch.Tensor:
-    """Rectified-flow loss per sample: the model predicts the velocity ``noise - latents``."""
+              sigmas: torch.Tensor, reference: torch.Tensor | None = None) -> torch.Tensor:
+    """Rectified-flow loss per sample: the model predicts the velocity ``noise - latents``.
+
+    ``reference`` holds the clean latents of the "before" images of edit pairs. The model sees them as extra
+    tokens with their own time coordinate; its output for those tokens is discarded, as when sampling.
+    """
     s = sigmas.view(-1, 1, 1, 1)
     noisy = (1 - s) * latents + s * noise
     pack = Flux2KleinPipeline._pack_latents
+    tokens, ids = pack(noisy), Flux2KleinPipeline._prepare_latent_ids(latents)
+    n = tokens.shape[1]
+    if reference is not None:
+        reference_ids = Flux2KleinPipeline._prepare_image_ids([reference[:1]]).expand(len(reference), -1, -1)
+        tokens, ids = torch.cat([tokens, pack(reference)], dim=1), torch.cat([ids, reference_ids], dim=1)
     prediction = transformer(
-        hidden_states=pack(noisy).to(transformer.dtype),
+        hidden_states=tokens.to(transformer.dtype),
         encoder_hidden_states=prompt_embeds.to(transformer.dtype),
         timestep=sigmas.to(transformer.dtype),  # the transformer multiplies by 1000 itself
-        img_ids=Flux2KleinPipeline._prepare_latent_ids(latents).to(latents.device),
+        img_ids=ids.to(latents.device),
         txt_ids=Flux2KleinPipeline._prepare_text_ids(prompt_embeds).to(latents.device),
         guidance=None,  # klein has no guidance embedding
         return_dict=False,
-    )[0]
+    )[0][:, :n]
     return (prediction.float() - pack(noise - latents).float()).pow(2).mean(dim=(1, 2))
 
 
