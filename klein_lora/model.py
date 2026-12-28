@@ -99,15 +99,19 @@ def load_transformer(cfg: Config, device: torch.device) -> Flux2Transformer2DMod
 
 
 def _widen_residual_stream(model: Flux2Transformer2DModel, device: torch.device) -> None:
-    """Keep the sums that run through all blocks in fp32, as they can pass fp16's limit of 65504.
+    """Keep the sums that run through all blocks in fp32: some text tokens reach 87000, above fp16's limit of 65504.
 
-    The blocks add to the output of these two layers, so its dtype carries through. The layers themselves also run
-    in fp32, because the prompt embeddings contain values above 16000.
+    The blocks compute ``x = x + gate * output``. ``x`` starts out as the output of the two embedders. The gates come
+    from the modulation layers and must be fp32 too, or the product overflows before it is added. The embedders also
+    run in fp32, because the prompt embeddings contain values above 16000.
     """
     for layer in (model.x_embedder, model.context_embedder):
         layer.float()
         full_precision = torch.autocast(device.type, enabled=False)(layer.forward)
         layer.forward = lambda x, forward=full_precision: forward(x.float())
+    for layer in (model.double_stream_modulation_img, model.double_stream_modulation_txt,
+                  model.single_stream_modulation):
+        layer.register_forward_hook(lambda module, args, output: output.float())
 
 
 # --- encoding ----------------------------------------------------------------------------------------

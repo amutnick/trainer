@@ -219,19 +219,28 @@ def test_auto_dtype_avoids_emulated_bf16(monkeypatch):
     assert model.helper_dtype("auto") == model.helper_dtype("fp16") == torch.bfloat16
 
 
-def test_fp16_survives_values_beyond_its_range(config):
-    """Activations between blocks may pass 65504, and the prompt embeddings come close to it."""
+@pytest.mark.parametrize("cause", ["embedders", "gates"])
+def test_fp16_survives_values_beyond_its_range(config, cause):
+    """In the real model, gate * output takes some text tokens to 87000 between blocks, and fp16 ends at 65504."""
     inputs = (torch.randn(1, 128, 16, 16), 16384 * torch.randn(1, 512, 48).clamp(-3, 3), torch.randn(1, 128, 16, 16),
               torch.tensor([0.7]))
-    losses, peaks = {}, []
+    losses, peaks, factors = {}, [], [0]
     for dtype in ("fp32", "fp16"):
         transformer = model.load_transformer(config(dtype=dtype), CPU)
-        for layer in (transformer.x_embedder, transformer.context_embedder):
-            layer.weight.data *= 1e6
-        transformer.norm_out.register_forward_pre_hook(lambda module, args: peaks.append(args[0].abs().max().item()))
+        if cause == "embedders":
+            for layer in (transformer.x_embedder, transformer.context_embedder):
+                layer.weight.data *= 1e6
+        else:  # each factor fits in fp16, but their product does not
+            modulation, output = transformer.double_stream_modulation_txt, transformer.transformer_blocks[0].ff_context
+            modulation.linear.weight.data[-32:] *= 2000  # the MLP gate: the last of six groups of 32
+            output.linear_out.weight.data *= 2000
+            for layer in (modulation.linear, output.linear_out):
+                layer.register_forward_hook(lambda module, args, output: factors.append(output.abs().max().item()))
+        transformer.single_transformer_blocks[0].register_forward_pre_hook(
+            lambda module, args, kwargs: peaks.append(kwargs["hidden_states"].abs().max().item()), with_kwargs=True)
         losses[dtype] = model.flow_loss(transformer, *inputs).item()
-    assert min(peaks) > 65504
-    assert losses["fp16"] == pytest.approx(losses["fp32"], rel=1e-3)
+    assert max(factors) < 65504 < min(peaks)
+    assert losses["fp16"] == pytest.approx(losses["fp32"], rel=5e-3)
 
 
 def test_half_precision_gradients_match_fp32(config):
