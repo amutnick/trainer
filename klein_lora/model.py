@@ -40,6 +40,23 @@ def pick_device() -> torch.device:
     return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 
 
+def training_dtype(name: str, device: torch.device) -> torch.dtype:
+    """Resolve train.dtype. GPUs older than Ampere, such as the T4, only emulate bf16, which is far slower than fp16."""
+    if name != "auto":
+        return DTYPES[name]
+    emulated = device.type == "cuda" and not torch.cuda.is_bf16_supported(including_emulation=False)
+    return torch.float16 if emulated else torch.bfloat16
+
+
+def helper_dtype(name: str) -> torch.dtype:
+    """For the text encoder and the preview VAE: never fp16, whose range is too small for them."""
+    return torch.float32 if name == "fp32" else torch.bfloat16
+
+
+def autocast(device: torch.device, dtype: torch.dtype) -> torch.autocast:
+    return torch.autocast(device.type, dtype=dtype, enabled=dtype != torch.float32)
+
+
 # --- loading -----------------------------------------------------------------------------------------
 
 
@@ -57,7 +74,8 @@ def load_text_pipeline(base: str, dtype: torch.dtype, device: torch.device) -> F
 
 
 def load_transformer(cfg: Config, device: torch.device) -> Flux2Transformer2DModel:
-    dtype, quantize = DTYPES[cfg.train.dtype], cfg.train.quantize
+    """The frozen transformer. It applies its own autocast, so callers need none."""
+    dtype, quantize = training_dtype(cfg.train.dtype, device), cfg.train.quantize
     kwargs = {}
     if quantize != "none":
         if device.type != "cuda":
@@ -73,7 +91,23 @@ def load_transformer(cfg: Config, device: torch.device) -> Flux2Transformer2DMod
         cfg.base_model, subfolder="transformer", dtype=dtype, **kwargs)
     if quantize == "none":
         model.to(device)
+    if dtype == torch.float16:
+        _widen_residual_stream(model, device)
+        model.proj_out.register_forward_hook(lambda module, args, output: output.float())  # latents mix with bf16 ones
+    model.forward = autocast(device, dtype)(model.forward)
     return model.requires_grad_(False)
+
+
+def _widen_residual_stream(model: Flux2Transformer2DModel, device: torch.device) -> None:
+    """Keep the sums that run through all blocks in fp32, as they can pass fp16's limit of 65504.
+
+    The blocks add to the output of these two layers, so its dtype carries through. The layers themselves also run
+    in fp32, because the prompt embeddings contain values above 16000.
+    """
+    for layer in (model.x_embedder, model.context_embedder):
+        layer.float()
+        full_precision = torch.autocast(device.type, enabled=False)(layer.forward)
+        layer.forward = lambda x, forward=full_precision: forward(x.float())
 
 
 # --- encoding ----------------------------------------------------------------------------------------
@@ -129,10 +163,12 @@ def flow_loss(transformer, latents: torch.Tensor, prompt_embeds: torch.Tensor, n
     if reference is not None:
         reference_ids = Flux2KleinPipeline._prepare_image_ids([reference[:1]]).expand(len(reference), -1, -1)
         tokens, ids = torch.cat([tokens, pack(reference)], dim=1), torch.cat([ids, reference_ids], dim=1)
+    # Everything goes in as fp32. The transformer casts the timestep to the dtype of hidden_states and then multiplies
+    # it by 1000, so in half precision it would be off by up to 2 of the 1000 steps.
     prediction = transformer(
-        hidden_states=tokens.to(transformer.dtype),
-        encoder_hidden_states=prompt_embeds.to(transformer.dtype),
-        timestep=sigmas.to(transformer.dtype),  # the transformer multiplies by 1000 itself
+        hidden_states=tokens.float(),
+        encoder_hidden_states=prompt_embeds.float(),
+        timestep=sigmas.float(),
         img_ids=ids.to(latents.device),
         txt_ids=Flux2KleinPipeline._prepare_text_ids(prompt_embeds).to(latents.device),
         guidance=None,  # klein has no guidance embedding
@@ -165,7 +201,7 @@ def add_lora(model: Flux2Transformer2DModel, cfg: NetworkConfig) -> list[torch.n
         init_lora_weights="gaussian", target_modules=resolve_targets(model, cfg.targets)))
     params = [p for p in model.parameters() if p.requires_grad]
     for p in params:
-        p.data = p.data.float()  # tiny updates vanish in bf16
+        p.data = p.data.float()  # tiny updates vanish in half precision
     return params
 
 

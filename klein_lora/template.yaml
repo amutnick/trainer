@@ -34,7 +34,7 @@ train:
   caption_dropout: 0.05       # chance of training a sample with an empty prompt (keeps CFG working)
   gradient_checkpointing: true
   quantize: none              # none | int8 | nf4 (CUDA only)
-  dtype: bf16                 # bf16 | fp32
+  dtype: auto                 # auto | bf16 | fp16 | fp32; auto = bf16, or fp16 on older GPUs such as the T4
   seed: 42
 
 timesteps:

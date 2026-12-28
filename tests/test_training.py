@@ -4,7 +4,7 @@ import signal
 import numpy as np
 import pytest
 import torch
-from diffusers import Flux2KleinPipeline, Flux2Transformer2DModel
+from diffusers import AutoencoderKLFlux2, Flux2KleinPipeline, Flux2Transformer2DModel
 from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import load_file
@@ -187,9 +187,9 @@ def test_training_learns_only_the_lora(config):
     assert all(v.dtype == torch.float16 for v in load_file(path).values())
 
 
-@pytest.mark.parametrize("optimizer", ["adamw", "prodigy"])
-def test_resume_is_exact(config, optimizer):
-    extra = dict(steps=6, optimizer=optimizer, batch_size=2, grad_accum=2, caption_dropout=0.3)
+@pytest.mark.parametrize(("optimizer", "dtype"), [("adamw", "fp32"), ("prodigy", "fp32"), ("adamw", "fp16")])
+def test_resume_is_exact(config, optimizer, dtype):
+    extra = dict(steps=6, optimizer=optimizer, dtype=dtype, batch_size=2, grad_accum=2, caption_dropout=0.3)
     tweaks = ["network.dropout=0.1", "save.dtype=fp32"]
     whole = load_file(Trainer(config("name=whole", *tweaks, **extra), device=CPU).run())
 
@@ -205,6 +205,79 @@ def test_resume_is_exact(config, optimizer):
         assert torch.equal(v, resumed[k]), k
     steps = [json.loads(x)["step"] for x in (cfg.run_dir / "metrics.jsonl").read_text().splitlines()]
     assert steps == [1, 2, 3, 4, 5, 6]
+
+
+# --- fp16 --------------------------------------------------------------------------------------------
+
+
+def test_auto_dtype_avoids_emulated_bf16(monkeypatch):
+    cuda = torch.device("cuda")
+    for native, expected in ((True, torch.bfloat16), (False, torch.float16)):
+        monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation, native=native: native)
+        assert model.training_dtype("auto", cuda) == expected
+        assert model.training_dtype("auto", CPU) == model.training_dtype("bf16", cuda) == torch.bfloat16
+    assert model.helper_dtype("auto") == model.helper_dtype("fp16") == torch.bfloat16
+
+
+def test_fp16_survives_values_beyond_its_range(config):
+    """Activations between blocks may pass 65504, and the prompt embeddings come close to it."""
+    inputs = (torch.randn(1, 128, 16, 16), 16384 * torch.randn(1, 512, 48).clamp(-3, 3), torch.randn(1, 128, 16, 16),
+              torch.tensor([0.7]))
+    losses, peaks = {}, []
+    for dtype in ("fp32", "fp16"):
+        transformer = model.load_transformer(config(dtype=dtype), CPU)
+        for layer in (transformer.x_embedder, transformer.context_embedder):
+            layer.weight.data *= 1e6
+        transformer.norm_out.register_forward_pre_hook(lambda module, args: peaks.append(args[0].abs().max().item()))
+        losses[dtype] = model.flow_loss(transformer, *inputs).item()
+    assert min(peaks) > 65504
+    assert losses["fp16"] == pytest.approx(losses["fp32"], rel=1e-3)
+
+
+def test_half_precision_gradients_match_fp32(config):
+    """Compared at identical weights: whole runs drift apart, as Adam amplifies rounding in tiny gradients."""
+    gradients = {}
+    for dtype in ("fp32", "bf16", "fp16"):
+        trainer = Trainer(config(f"name={dtype}", dtype=dtype, steps=1), device=CPU)
+        trainer.run()
+        torch.manual_seed(0)
+        for p in trainer.params:
+            p.data = 0.02 * torch.randn_like(p)
+        steps = []
+        for step in range(5):
+            trainer._gradients(step)
+            steps.append(torch.cat([p.grad.flatten() for p in trainer.params]))
+            trainer.optimizer.zero_grad()
+            trainer.scaler.update(trainer.scaler.get_scale())
+        gradients[dtype] = steps
+    for dtype, limit in (("bf16", 0.05), ("fp16", 0.01)):  # rounded timesteps or unscaled fp16 give 0.1 or more
+        for half, full in zip(gradients[dtype], gradients["fp32"], strict=True):
+            assert (half - full).norm() / full.norm() < limit, dtype
+
+
+def test_fp16_gradient_overflow_redoes_the_step(config):
+    cfg = config(dtype="fp16", steps=3)
+    normal = load_file(Trainer(cfg, device=CPU).run())
+    trainer = Trainer(config("name=overflow", dtype="fp16", steps=3), device=CPU)
+    trainer.scaler = torch.amp.GradScaler("cpu", init_scale=2.0**60)
+    calls, real = [], trainer._micro_step
+    trainer._micro_step = lambda n: calls.append(n) or real(n)
+    result = load_file(trainer.run())
+    assert calls[0] == calls[1] == 0 and calls[-2:] == [1, 2]  # only the first step was repeated
+    assert trainer.scaler.get_scale() < 2.0**60
+    for k, v in normal.items():
+        torch.testing.assert_close(result[k], v, rtol=0.05, atol=1e-3)
+
+
+def test_a_bf16_run_can_continue_in_fp16_and_back(config):
+    Trainer(config(dtype="bf16", steps=2), device=CPU).run()
+    path = config(dtype="fp16", steps=4).run_dir / "resume.pt"
+    state = torch.load(path)
+    del state["scaler"]  # as saved before fp16 was supported
+    torch.save(state, path)
+    Trainer(config(dtype="fp16", steps=4), resume=True, device=CPU).run()
+    Trainer(config(dtype="bf16", steps=6), resume=True, device=CPU).run()
+    assert torch.load(path)["step"] == 6
 
 
 def test_interrupt_saves_and_can_resume(config):
@@ -248,15 +321,25 @@ def test_run_guards(config):
         Trainer(config("name=q", "train.quantize=nf4"), device=CPU).run()
 
 
-def test_command_line_end_to_end(make_config, tiny_base, tmp_path, capsys):
-    """bf16 autocast, previews, gradient checkpointing, every target, then generation from the result."""
+@pytest.mark.parametrize("dtype", ["auto", "fp16"])
+def test_command_line_end_to_end(make_config, tiny_base, tmp_path, capsys, monkeypatch, dtype):
+    """Autocast, previews, gradient checkpointing, every target, then generation from the result."""
+    decoded, real = [], AutoencoderKLFlux2.decode
+
+    def decode(self, *args, **kwargs):
+        self.decoder.conv_out.register_forward_hook(lambda module, args, output: decoded.append(output.dtype))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(AutoencoderKLFlux2, "decode", decode)
     path = make_config(
         base_model=str(tiny_base), network={"rank": 2, "alpha": 1, "targets": "all"},
-        train={"steps": 2, "warmup_steps": 1}, save={"every": 1, "tensorboard": True},
+        train={"steps": 2, "warmup_steps": 1, "dtype": dtype}, save={"every": 1, "tensorboard": True},
         sample={"every": 1, "prompts": ["a photo of [trigger]"], "width": 256, "height": 320, "steps": 2})
     assert main(["check", str(path)]) == 0
     assert "Ready to train" in capsys.readouterr().out
     assert main(["train", str(path)]) == 0
+    assert f"training in {'float16' if dtype == 'fp16' else 'bfloat16'}" in capsys.readouterr().out
+    assert set(decoded) == {torch.bfloat16}  # the VAE never runs in fp16
     run = tmp_path / "out" / "run"
     assert sorted(p.name for p in run.glob("*.safetensors")) == ["run-step000001.safetensors", "run.safetensors"]
     previews = sorted((run / "samples").iterdir())

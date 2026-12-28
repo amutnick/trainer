@@ -88,7 +88,7 @@ class Cache:
         prompts = {"", *(i.caption for i in items), *self.sample_prompts()}
         prompts = [p for p in sorted(prompts) if not self.prompt_path(p).exists()]
         if prompts:
-            pipe = model.load_text_pipeline(self.cfg.base_model, model.DTYPES[self.cfg.train.dtype], device)
+            pipe = model.load_text_pipeline(self.cfg.base_model, model.helper_dtype(self.cfg.train.dtype), device)
             for prompt in tqdm(prompts, desc="Encoding captions"):
                 self._write(self.prompt_path(prompt), model.encode_prompt(pipe, prompt)[0])
             del pipe

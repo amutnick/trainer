@@ -52,7 +52,7 @@ class TrainConfig:
     caption_dropout: float = 0.05
     gradient_checkpointing: bool = True
     quantize: str = "none"
-    dtype: str = "bf16"
+    dtype: str = "auto"
     seed: int = 42
 
 
@@ -137,7 +137,7 @@ class Config:
         choice("train.optimizer", t.optimizer, ("adamw", "adamw8bit", "prodigy"))
         choice("train.lr_schedule", t.lr_schedule, ("constant", "cosine", "linear"))
         choice("train.quantize", t.quantize, ("none", "int8", "nf4"))
-        choice("train.dtype", t.dtype, ("bf16", "fp32"))
+        choice("train.dtype", t.dtype, ("auto", "bf16", "fp16", "fp32"))
         choice("timesteps.sampling", ts.sampling, ("logit_normal", "uniform"))
         need(ts.std > 0, "timesteps.std must be above 0")
         if isinstance(ts.shift, str):

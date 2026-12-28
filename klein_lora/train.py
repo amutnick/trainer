@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import json
 import math
@@ -45,12 +44,6 @@ def make_optimizer(params: list[torch.nn.Parameter], cfg: TrainConfig) -> torch.
         raise ConfigError(f"{cfg.optimizer} is not installed: pip install -e '.[{extra}]'") from e
 
 
-def autocast(cfg: Config, device: torch.device):
-    if cfg.train.dtype == "fp32":
-        return contextlib.nullcontext()
-    return torch.autocast(device.type, dtype=model.DTYPES[cfg.train.dtype])
-
-
 class StopFlag:
     """The first Ctrl-C (or SIGTERM) finishes the step and saves; a second one aborts."""
 
@@ -83,6 +76,9 @@ class Trainer:
         self.cfg, self.resume = cfg, resume
         self.device = device or model.pick_device()
         self._cuda = self.device.type == "cuda"
+        self.dtype = model.training_dtype(cfg.train.dtype, self.device)
+        # fp16 gradients are scaled up so that small ones do not round to zero.
+        self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.dtype == torch.float16)
         self.dir = cfg.run_dir
         self.state_path = self.dir / "resume.pt"
         if resume and not self.state_path.exists():
@@ -119,7 +115,8 @@ class Trainer:
         pairs = f" ({found.pairs} edit pairs)" if found.pairs else ""
         print(f"{found.images} images{pairs}, {self.plan.batches_per_epoch} batches per epoch, "
               f"about {t.steps * t.grad_accum / self.plan.batches_per_epoch:.1f} epochs; "
-              f"{sum(p.numel() for p in self.params) / 1e6:.1f}M trainable parameters")
+              f"{sum(p.numel() for p in self.params) / 1e6:.1f}M trainable parameters; "
+              f"training in {str(self.dtype).removeprefix('torch.')}")
         final = self.dir / f"{cfg.name}.safetensors"
         self._tensorboard = self._open_tensorboard()
         try:
@@ -150,12 +147,13 @@ class Trainer:
                 began = time.perf_counter()
                 for group in self.optimizer.param_groups:
                     group["lr"] = t.lr * lr_factor(step, t)
-                loss = sum(self._micro_step(step * t.grad_accum + i) for i in range(t.grad_accum))
-                norm = torch.nn.utils.clip_grad_norm_(self.params, t.max_grad_norm).item()
+                loss, norm = self._gradients(step)
                 if not (math.isfinite(loss) and math.isfinite(norm)):
+                    advice = " or set train.dtype to bf16" if self.scaler.is_enabled() else ""
                     raise RuntimeError(f"loss became {loss} (gradient norm {norm}) at step {step + 1}. The last save "
-                                       "is intact; lower train.lr and resume from it with --resume.")
-                self.optimizer.step()
+                                       f"is intact; lower train.lr{advice} and resume from it with --resume.")
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
                 self.optimizer.zero_grad(set_to_none=True)
 
                 done = step + 1
@@ -172,6 +170,20 @@ class Trainer:
                 if cfg.sample.every and (done % cfg.sample.every == 0 or done == t.steps):
                     self._sample(done)
         return t.steps
+
+    def _gradients(self, step: int) -> tuple[float, float]:
+        """Accumulate and clip the gradients of one step; returns the loss and the norm before clipping."""
+        t = self.cfg.train
+        while True:
+            loss = sum(self._micro_step(step * t.grad_accum + i) for i in range(t.grad_accum))
+            self.scaler.unscale_(self.optimizer)
+            norm = torch.nn.utils.clip_grad_norm_(self.params, t.max_grad_norm).item()
+            scale = self.scaler.get_scale()
+            if math.isfinite(norm) or not math.isfinite(loss) or scale <= 1:
+                return loss, norm
+            # Only the scaled gradients overflowed. Redo the step rather than skip it, so that every step counts.
+            self.scaler.update(scale / 2)
+            self.optimizer.zero_grad(set_to_none=True)
 
     def _micro_step(self, n: int) -> float:
         """One forward and backward pass. All randomness comes from (seed, n), so resuming is exact."""
@@ -193,10 +205,9 @@ class Trainer:
         weights = torch.tensor([i.weight for i in batch])
         latents, prompts, noise, sigmas, weights = (
             x.to(self.device) for x in (latents, prompts, noise, sigmas, weights))
-        with autocast(cfg, self.device):
-            losses = model.flow_loss(self.transformer, latents, prompts, noise, sigmas, reference)
+        losses = model.flow_loss(self.transformer, latents, prompts, noise, sigmas, reference)
         loss = (losses * weights).mean() / t.grad_accum
-        loss.backward()
+        self.scaler.scale(loss).backward()
         return loss.item()
 
     # --- output ---
@@ -211,7 +222,8 @@ class Trainer:
     def _save_state(self, step: int) -> None:
         tmp = self.state_path.with_suffix(".tmp")
         torch.save({"step": step, "fingerprint": resume_fingerprint(self.cfg),
-                    "lora": model.lora_state(self.transformer), "optimizer": self.optimizer.state_dict()}, tmp)
+                    "lora": model.lora_state(self.transformer), "optimizer": self.optimizer.state_dict(),
+                    "scaler": self.scaler.state_dict()}, tmp)
         os.replace(tmp, self.state_path)
 
     def _load_state(self) -> int:
@@ -221,6 +233,8 @@ class Trainer:
                               f"this run was started with {state['fingerprint']}")
         model.load_lora_state(self.transformer, state["lora"])
         self.optimizer.load_state_dict(state["optimizer"])
+        if state.get("scaler"):  # empty unless the run was saved in fp16
+            self.scaler.load_state_dict(state["scaler"])
         return state["step"]
 
     def _checked_sample_images(self) -> list[str]:
@@ -243,7 +257,7 @@ class Trainer:
         prompts = self.cache.sample_prompts()
         if not prompts:
             return
-        dtype = model.DTYPES[cfg.train.dtype]
+        dtype = model.helper_dtype(cfg.train.dtype)
         vae = model.load_vae(cfg.base_model, dtype, self.device)
         pipe = Flux2KleinPipeline(scheduler=model.load_scheduler(cfg.base_model), vae=vae, text_encoder=None,
                                   tokenizer=None, transformer=self.transformer)
@@ -253,7 +267,7 @@ class Trainer:
         self.transformer.eval()
         try:
             for i, prompt in enumerate(prompts):
-                with autocast(cfg, self.device):
+                with model.autocast(self.device, dtype):  # for the VAE; the transformer applies its own
                     image = pipe(
                         prompt_embeds=self.cache.prompt(prompt)[None].to(self.device, dtype),
                         negative_prompt_embeds=self.cache.prompt("")[None].to(self.device, dtype),

@@ -3,9 +3,9 @@
 Train LoRAs for [FLUX.2 \[klein\] Base 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B)
 on one NVIDIA GPU: from captioned images (a subject or style), or from before/after pairs (an edit).
 
-> **Status:** tested on CPU with a miniature randomly initialised klein (same model classes). It has not yet been
-> run with the real weights or on a GPU, and `quantize` and `adamw8bit` are untested because they need CUDA.
-> Do a short run first: `--set train.steps=20 --set sample.every=0`.
+> **Status:** training, previews and resuming work with the real weights on a Colab T4 in bf16. The automated tests use
+> a miniature randomly initialised klein on CPU. fp16 has so far only been tested that way, and `quantize` and
+> `adamw8bit` are untested because they need CUDA. Do a short run first: `--set train.steps=20 --set sample.every=0`.
 
 ## Google Colab
 
@@ -115,6 +115,7 @@ LoRAs are in diffusers format. ComfyUI is reported to need v0.10.0 or later for 
 | Character or object | rank 16-32, `lr: 1e-4`, 1500-3000 steps |
 | Out of memory | `resolution: [768]` or `[512]`, then `optimizer: adamw8bit`, then `quantize: int8` or `nf4` |
 | Overfitting (previews copy the training images) | use an earlier step file, or lower the rank or learning rate |
+| Training stops because the loss became `nan` in fp16 | `dtype: bf16` and `--resume`; slower on old GPUs, but safe |
 | Learning too little | more steps, `targets: all`, or a higher rank |
 
 Learning rates and steps follow
@@ -127,7 +128,9 @@ The loss is noisy because it depends mostly on the random noise level of each st
   never in GPU memory together during training.
 - The loss is rectified flow. Noise levels are drawn from a logit-normal distribution and shifted by resolution
   using the model's own scheduler settings.
-- The base stays frozen in bf16 and the LoRA trains in fp32.
+- The base stays frozen in bf16 and the LoRA trains in fp32. GPUs older than Ampere, such as the T4, only emulate bf16,
+  which is very slow, so there `dtype: auto` picks fp16 for the transformer, with loss scaling. A run can switch
+  between the two when it resumes.
 - All randomness derives from the seed and step number, which is what makes resuming exact.
 - `alpha / rank` is folded into the exported weights, so a LoRA has the same strength in every tool.
 
