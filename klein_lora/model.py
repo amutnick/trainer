@@ -74,8 +74,12 @@ def load_text_pipeline(base: str, dtype: torch.dtype, device: torch.device) -> F
 
 
 def load_transformer(cfg: Config, device: torch.device) -> Flux2Transformer2DModel:
+    return open_transformer(cfg.base_model, training_dtype(cfg.train.dtype, device), device, cfg.train.quantize)
+
+
+def open_transformer(base: str, dtype: torch.dtype, device: torch.device,
+                     quantize: str = "none") -> Flux2Transformer2DModel:
     """The frozen transformer. It applies its own autocast, so callers need none."""
-    dtype, quantize = training_dtype(cfg.train.dtype, device), cfg.train.quantize
     kwargs = {}
     if quantize != "none":
         if device.type != "cuda":
@@ -87,8 +91,7 @@ def load_transformer(cfg: Config, device: torch.device) -> Flux2Transformer2DMod
             BitsAndBytesConfig(load_in_8bit=True) if quantize == "int8" else
             BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=dtype)
         )
-    model = Flux2Transformer2DModel.from_pretrained(
-        cfg.base_model, subfolder="transformer", dtype=dtype, **kwargs)
+    model = Flux2Transformer2DModel.from_pretrained(base, subfolder="transformer", dtype=dtype, **kwargs)
     if quantize == "none":
         model.to(device)
     if dtype == torch.float16:

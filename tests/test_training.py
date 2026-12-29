@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 from diffusers import AutoencoderKLFlux2, Flux2KleinPipeline, Flux2Transformer2DModel
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 from safetensors import safe_open
 from safetensors.torch import load_file
 
@@ -13,6 +13,7 @@ from klein_lora import model
 from klein_lora.cli import main
 from klein_lora.config import ConfigError, NetworkConfig, TimestepConfig, TrainConfig, load_config
 from klein_lora.data import fit_image, load_image
+from klein_lora.generate import generate
 from klein_lora.train import Trainer, lr_factor
 
 CPU = torch.device("cpu")
@@ -373,10 +374,36 @@ def test_command_line_end_to_end(make_config, tiny_base, tmp_path, capsys, monke
     previews = sorted((run / "samples").iterdir())
     assert [p.name for p in previews] == [f"step00000{i}_00.png" for i in range(3)]
     assert Image.open(previews[0]).size == (256, 320)
-    assert main(["generate", "a photo of sks", "--lora", str(run / "run.safetensors"), "--model", str(tiny_base),
-                 "--width", "256", "--height", "256", "--steps", "2", "--count", "2",
+    assert main(["generate", "a photo of sks", "sks at the beach", "--lora", str(run / "run.safetensors"), "--model",
+                 str(tiny_base), "--width", "256", "--height", "256", "--steps", "2", "--count", "2",
                  "--out", str(tmp_path / "gen")]) == 0
-    assert len(list((tmp_path / "gen").iterdir())) == 2
+    assert sorted(p.name for p in (tmp_path / "gen").iterdir()) == [
+        f"run_seed{seed}_{n:02d}.png" for seed in (42, 43) for n in range(2)]
+
+
+def test_generate_gives_the_same_picture_in_every_precision(config, tiny_base, tmp_path):
+    """Including the LoRA and its strength, and compared with the whole pipeline loaded in one piece."""
+    lora = Trainer(config(steps=20, lr=5e-2), device=CPU).run()
+    pipe = Flux2KleinPipeline.from_pretrained(tiny_base, dtype=torch.float32)
+    options = {"width": 256, "height": 256}
+
+    def reference():
+        seed = torch.Generator().manual_seed(42)
+        return pipe(prompt="sks", **options, num_inference_steps=4, generator=seed).images[0]
+
+    plain = reference()
+    pipe.load_lora_weights(str(lora.parent), weight_name=lora.name, adapter_name="lora")
+    pipe.set_adapters("lora", 0.5)
+    expected = reference()
+
+    def difference(a, b):
+        return max(ImageStat.Stat(ImageChops.difference(a, b)).mean)
+
+    assert difference(plain, expected) > 10
+    for dtype, tolerance in (("fp32", 0), ("fp16", 2), ("bf16", 3)):
+        (path,) = generate(["sks"], str(tiny_base), tmp_path / dtype, lora=lora, scale=0.5, steps=4, dtype=dtype,
+                           device=CPU, **options)
+        assert difference(Image.open(path), expected) <= tolerance
 
 
 def test_edit_training_pairs_each_target_with_its_own_reference(make_config, tiny_base, images, references,

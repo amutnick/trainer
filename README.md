@@ -3,9 +3,9 @@
 Train LoRAs for [FLUX.2 \[klein\] Base 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B)
 on one NVIDIA GPU: from captioned images (a subject or style), or from before/after pairs (an edit).
 
-> **Status:** training, previews and resuming work with the real weights on a Colab T4 in bf16. The automated tests use
-> a miniature randomly initialised klein on CPU. fp16 has been checked with the real weights on a CPU, where it is closer
-> to full precision than bf16. `quantize` and `adamw8bit` are untested because they need CUDA. Do a short run first:
+> **Status:** training, previews and resuming work with the real weights on a Colab T4, in bf16 and in the much faster
+> fp16. The automated tests use a miniature randomly initialised klein on CPU. `generate` has been checked with the real
+> weights on a CPU. `quantize` and `adamw8bit` are untested because they need CUDA. Do a short run first:
 > `--set train.steps=20 --set sample.every=0`.
 
 ## Google Colab
@@ -62,6 +62,9 @@ The base model (about 16 GB) downloads from Hugging Face on first use.
    klein-lora generate "a photo of sks_dog in space" --lora output/my_dog/my_dog.safetensors
    klein-lora generate "a photo of sks_dog in space" --lora output/my_dog/my_dog.safetensors --model distilled
    ```
+
+   The distilled model needs 4 steps instead of 50, so it is good for quick drafts. Several prompts in one command save
+   loading the model again. `--no-offload` is faster and fits in 16 GB up to 768 x 768.
 
 ## Edit LoRAs
 

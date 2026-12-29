@@ -50,11 +50,6 @@ def cmd_train(args) -> int:
 
 
 def cmd_generate(args) -> int:
-    import torch
-    from diffusers import Flux2KleinPipeline
-
-    from .model import pick_device
-
     for key in ("width", "height"):
         if getattr(args, key) is None:
             if not args.image:
@@ -66,33 +61,13 @@ def cmd_generate(args) -> int:
     for path in args.image:
         if not Path(path).is_file():
             raise ConfigError(f"image not found: {path}")
-    images = [load_image(Path(p)) for p in args.image] or None
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    device = pick_device()
-    dtype = torch.float32 if device.type == "cpu" else torch.bfloat16
-    pipe = Flux2KleinPipeline.from_pretrained(MODELS.get(args.model, args.model), dtype=dtype)
-    distilled = args.model == "distilled" or pipe.config.is_distilled
-    if args.lora:
-        lora = Path(args.lora)
-        pipe.load_lora_weights(str(lora.parent), weight_name=lora.name, adapter_name="lora")
-        pipe.set_adapters("lora", args.scale)
-    if device.type == "cuda" and not args.no_offload:
-        pipe.enable_model_cpu_offload()
-    else:
-        pipe.to(device)
-    steps = args.steps or (4 if distilled else 50)
-    guidance = args.guidance if args.guidance is not None else (1.0 if distilled else 4.0)
-    for i in range(args.count):
-        seed = args.seed + i
-        image = pipe(prompt=args.prompt, image=images, width=args.width, height=args.height, num_inference_steps=steps,
-                     guidance_scale=guidance, generator=torch.Generator().manual_seed(seed)).images[0]
-        stem = Path(args.lora).stem if args.lora else "base"
-        n = 0
-        while (path := out / f"{stem}_seed{seed}_{n:02d}.png").exists():
-            n += 1
-        image.save(path)
-        print(path)
+
+    from .generate import generate
+
+    generate(args.prompt, MODELS.get(args.model, args.model), Path(args.out),
+             images=[load_image(Path(p)) for p in args.image] or None, lora=Path(args.lora) if args.lora else None,
+             scale=args.scale, width=args.width, height=args.height, steps=args.steps, guidance=args.guidance,
+             seed=args.seed, count=args.count, dtype=args.dtype, offload=not args.no_offload)
     return 0
 
 
@@ -114,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", action="store_true", help="continue from the last save")
 
     p = sub.add_parser("generate", help="generate images, with or without a LoRA")
-    p.add_argument("prompt")
+    p.add_argument("prompt", nargs="+", help="one or more prompts, each in quotes")
     p.add_argument("--lora", help="path to a .safetensors LoRA")
     p.add_argument("--scale", type=float, default=1.0, help="LoRA strength")
     p.add_argument("--model", default="base", help="base, distilled (4 steps), a hub id or a local folder")
@@ -125,8 +100,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steps", type=int, help="default: 50, or 4 for distilled")
     p.add_argument("--guidance", type=float, help="default: 4.0, or 1.0 for distilled")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--count", type=int, default=1, help="number of images; the seed goes up by one each time")
+    p.add_argument("--count", type=int, default=1, help="images per prompt; the seed goes up by one each time")
     p.add_argument("--out", default="output/generated")
+    p.add_argument("--dtype", default="auto", choices=["auto", "bf16", "fp16", "fp32"],
+                   help="precision of the transformer; auto picks the fastest that suits the GPU")
     p.add_argument("--no-offload", action="store_true", help="keep everything on the GPU (faster, more VRAM)")
     p.set_defaults(func=cmd_generate)
     return parser
