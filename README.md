@@ -98,7 +98,7 @@ klein-lora generate "turn this photo into a pencil sketch" --image photo.jpg --l
 ```
 output/my_dog/
   my_dog.safetensors               final LoRA
-  my_dog-step000250.safetensors    one per save.every steps
+  my_dog-step000250.safetensors    one per save.every steps, and any earlier final LoRA once you train further
   samples/                         previews; step 0 is the untrained baseline
   metrics.jsonl                    loss, gradient norm, learning rate, time and peak GPU memory per step
   config.yaml, resume.pt           exact settings, and the state used by --resume

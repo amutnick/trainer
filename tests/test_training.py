@@ -304,6 +304,25 @@ def test_interrupt_saves_and_can_resume(config):
     assert Trainer(cfg, resume=True, device=CPU).run().name == "run.safetensors"
 
 
+def test_continuing_a_finished_run_keeps_its_lora(config):
+    """Every finished version survives, whether or not the run that continues it gets to the end."""
+    finished = {}
+    for steps in (2, 3, 5):
+        final = Trainer(config(steps=steps), resume=steps > 2, device=CPU).run()
+        finished[steps] = final.read_bytes()
+    assert len(set(finished.values())) == 3
+    assert sorted(p.name for p in final.parent.iterdir() if p.suffix in (".safetensors", ".tmp")) == [
+        "run-step000002.safetensors", "run-step000003.safetensors", "run.safetensors"]
+    for steps in (2, 3):
+        assert (final.parent / f"run-step{steps:06d}.safetensors").read_bytes() == finished[steps]
+
+    trainer = Trainer(config(steps=9), resume=True, device=CPU)
+    trainer._loop = lambda start, stop: 1 / 0
+    with pytest.raises(ZeroDivisionError):
+        trainer.run()
+    assert (final.parent / "run-step000005.safetensors").read_bytes() == final.read_bytes() == finished[5]
+
+
 def test_cache_is_reused_and_invalidated(config, images, monkeypatch):
     Trainer(config(), device=CPU).run()
     encoded = []

@@ -4,6 +4,7 @@ import dataclasses
 import json
 import math
 import os
+import shutil
 import signal
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 import torch
 import yaml
 from diffusers import Flux2KleinPipeline
+from safetensors import safe_open
 from tqdm import tqdm
 
 from . import model
@@ -118,6 +120,7 @@ class Trainer:
               f"{sum(p.numel() for p in self.params) / 1e6:.1f}M trainable parameters; "
               f"training in {str(self.dtype).removeprefix('torch.')}")
         final = self.dir / f"{cfg.name}.safetensors"
+        self._keep_finished(final)
         self._tensorboard = self._open_tensorboard()
         try:
             with StopFlag() as stop, self._open_metrics(start) as self._log:
@@ -214,6 +217,18 @@ class Trainer:
 
     def lora_path(self, step: int) -> Path:
         return self.dir / f"{self.cfg.name}-step{step:06d}.safetensors"
+
+    def _keep_finished(self, final: Path) -> None:
+        """Continuing a finished run will overwrite its LoRA, so keep a copy under its step number."""
+        if not final.exists():
+            return
+        with safe_open(final, "pt") as f:
+            kept = self.lora_path(int(f.metadata()["step"]))
+        if not kept.exists():
+            tmp = kept.with_suffix(".tmp")
+            shutil.copyfile(final, tmp)
+            os.replace(tmp, kept)
+            print(f"Kept the finished LoRA as {kept.name}")
 
     def _save(self, step: int) -> None:
         model.export_lora(self.transformer, self.cfg, self.lora_path(step), step)
