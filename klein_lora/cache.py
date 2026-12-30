@@ -9,12 +9,13 @@ from __future__ import annotations
 import gc
 import hashlib
 import os
+import time
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load, save_file
 from tqdm import tqdm
 
 from . import model
@@ -22,6 +23,7 @@ from .config import Config
 from .data import Item, apply_trigger, fit_image, load_image
 
 VERSION = "1"  # bump when the encoding changes, to invalidate old files
+RETRY_WAITS = (1, 5, 15, 30, 60)  # seconds
 
 
 def free_memory() -> None:
@@ -38,11 +40,23 @@ def _file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _read(path: Path) -> torch.Tensor:
+    """Read a cached tensor. Network drives, such as Google Drive in Colab, can lose sight of a file for a moment."""
+    for wait in RETRY_WAITS:
+        try:
+            return load(path.read_bytes())["x"]
+        except OSError as e:
+            tqdm.write(f"Cannot read {path.name} ({type(e).__name__}); trying again in {wait} s")
+            time.sleep(wait)
+    return load(path.read_bytes())["x"]
+
+
 class Cache:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.root = Path(cfg.output_dir) / ".cache"
         self.prompt = lru_cache(maxsize=32)(self._load_prompt)  # about 8 MB each
+        self._latent = lru_cache(maxsize=512)(_read)  # about 1 MB each at 768 px; saves rereading them every epoch
         self._hash = lru_cache(maxsize=None)(_file_hash)  # per run, so the next one notices edited images
 
     def latent_path(self, item: Item) -> Path:
@@ -60,10 +74,10 @@ class Cache:
         os.replace(tmp, path)
 
     def latent(self, item: Item) -> torch.Tensor:
-        return load_file(self.latent_path(item))["x"]
+        return self._latent(self.latent_path(item))
 
     def _load_prompt(self, prompt: str) -> torch.Tensor:
-        return load_file(self.prompt_path(prompt))["x"]
+        return _read(self.prompt_path(prompt))
 
     def sample_prompts(self) -> list[str]:
         return [apply_trigger(p, self.cfg.trigger, prepend=False) for p in self.cfg.sample.prompts]

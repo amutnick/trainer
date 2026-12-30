@@ -1,5 +1,6 @@
 import json
 import signal
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -9,7 +10,7 @@ from PIL import Image, ImageChops, ImageStat
 from safetensors import safe_open
 from safetensors.torch import load_file
 
-from klein_lora import model
+from klein_lora import cache, model
 from klein_lora.cli import main
 from klein_lora.config import ConfigError, NetworkConfig, TimestepConfig, TrainConfig, load_config
 from klein_lora.data import fit_image, load_image
@@ -334,6 +335,28 @@ def test_cache_is_reused_and_invalidated(config, images, monkeypatch):
     Image.new("RGB", (300, 300), "red").save(images / "0.png")
     Trainer(config("name=three"), device=CPU).run()
     assert len(encoded) == 1
+
+
+def test_training_survives_a_drive_that_loses_files_for_a_moment(config, monkeypatch, capsys):
+    calm = load_file(Trainer(config("name=calm"), device=CPU).run())
+    real, failed = Path.read_bytes, []
+
+    def flaky(path):
+        if ".cache" in path.parts and path not in failed:
+            failed.append(path)
+            raise FileNotFoundError(path)
+        return real(path)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky)
+    monkeypatch.setattr(cache, "RETRY_WAITS", (0, 0))
+    shaken = load_file(Trainer(config("name=shaken"), device=CPU).run())
+    assert {p.parent.name for p in failed} == {"latents", "prompts"}
+    assert "trying again" in capsys.readouterr().out
+    assert all(torch.equal(calm[k], shaken[k]) for k in calm)
+
+    monkeypatch.setattr(Path, "read_bytes", lambda path: real(path.parent / "gone"))
+    with pytest.raises(FileNotFoundError):
+        cache._read(failed[0])
 
 
 def test_run_guards(config):
